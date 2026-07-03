@@ -28,6 +28,49 @@ result = run_umbrella(reviews)
 print(result.recommendation)
 ```
 
+`run_umbrella` validates its input by default (rejecting swapped confidence
+intervals, non-finite effects, `theta` outside its own CI, invalid AMSTAR-2
+codes, duplicate study/review IDs and fewer than two reviews). Pass
+`validate=False` to skip the checks. The convenience imports
+`from umbrella import run_umbrella, ReviewInput, load_reviews` are also
+available.
+
+### Command line
+
+After `pip install -e .` (or via `python -m umbrella`):
+
+```bash
+umbrella examples                       # list the built-in datasets
+umbrella run data/statins.json          # human-readable report
+umbrella run data/statins.json --json   # full verdict as JSON
+```
+
+Datasets are JSON files of the form `{"name": "...", "reviews": [ {...}, ... ]}`
+where each review record mirrors the `ReviewInput` fields. Load your own with
+`from umbrella import load_reviews`.
+
+## Benchmark
+
+`benchmark.py` runs the full pipeline over all three built-in datasets and
+prints a deterministic summary table (study overlap, meta-meta effect,
+discordance, certification):
+
+```bash
+python benchmark.py                 # table to stdout
+python benchmark.py --csv bench.csv # also write a CSV
+python benchmark.py --json          # machine-readable JSON
+```
+
+Example output:
+
+```
+Dataset                            k  CCA     GROOVE     Studies  Effect   SE      I2%   Discordance  Cert
+---------------------------------  -  ------  ---------  -------  -------  ------  ----  -----------  ----
+Statins for Primary CV Prevention  5  0.3446  Very High  37       -0.1884  0.0216  67.5  Major        PASS
+SGLT2i in Heart Failure            3  0.5714  Very High  7        -0.3762  0.0363  0.0   Concordant   PASS
+Ivermectin for COVID-19            4  0.5067  Very High  25       -0.4921  0.1444  61.6  Major        PASS
+```
+
 ## Features
 
 | Feature | Description |
