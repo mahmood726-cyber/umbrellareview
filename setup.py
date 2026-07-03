@@ -5,4 +5,9 @@ setup(
     packages=find_packages(),
     install_requires=["numpy>=1.24", "scipy>=1.10"],
     python_requires=">=3.11",
+    entry_points={
+        "console_scripts": [
+            "umbrella=umbrella.cli:main",
+        ],
+    },
 )
