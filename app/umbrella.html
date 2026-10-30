@@ -614,7 +614,9 @@ function sha256Hex(str) {
 }
 
 // ===== Constants =====
-const CRITICAL_ITEMS = new Set(['1', '2', '4', '7', '9', '11', '13']);
+// AMSTAR-2 critical domains (Shea et al. 2017, BMJ 358:j4008, Box 1): items 2, 4, 7, 9, 11, 13, 15
+const CRITICAL_ITEMS = new Set(['2', '4', '7', '9', '11', '13', '15']);
+const Z975 = 1.959963984540054; // qnorm(0.975)
 const ALL_ITEMS = Array.from({length: 16}, (_, i) => String(i + 1));
 const AMSTAR_LABELS = [
   'PICO components', 'Protocol registered', 'Study design explained',
@@ -713,14 +715,19 @@ function computeOverlap(revs) {
     return { cca: 0, groove: 'Slight', n_total_citations: 0, n_unique_studies: 0,
              n_reviews: c, overlap_matrix: [], study_frequency: {} };
   }
-  const sets = revs.map(r => new Set(r.study_ids || []));
+  const sets = revs.map(r => new Set((r.study_ids || []).map(id => String(id).trim()).filter(id => id.length > 0)));
   const allStudies = new Set();
   sets.forEach(s => s.forEach(id => allStudies.add(id)));
   const r = allStudies.size;
   let nTotal = 0;
   sets.forEach(s => nTotal += s.size);
   const denom = r * c - r;
-  let cca = denom > 0 ? (nTotal - r) / denom : 0;
+  if (!(denom > 0)) {
+    // No study ids: CCA = (N - r) / (r*c - r) is undefined; do not report it as 0 ("Slight").
+    return { cca: null, groove: 'Not computable', n_total_citations: nTotal, n_unique_studies: r,
+             n_reviews: c, overlap_matrix: sets.map(() => sets.map(() => 0)), study_frequency: {} };
+  }
+  let cca = (nTotal - r) / denom;
   cca = Math.max(0, Math.min(1, cca));
 
   // Pairwise overlap matrix
@@ -759,7 +766,7 @@ function scoreAmstar(reviewId, items) {
     if (v === 'yes') nYes++;
     if (CRITICAL_ITEMS.has(k) && v === 'yes') nCriticalYes++;
     if (CRITICAL_ITEMS.has(k) && v === 'no') nCriticalFlaw++;
-    if (!CRITICAL_ITEMS.has(k) && v !== 'yes') nNoncriticalWeakness++;
+    if (!CRITICAL_ITEMS.has(k) && v === 'no') nNoncriticalWeakness++;
   }
   let confidence;
   if (nCriticalFlaw === 0) {
@@ -784,11 +791,15 @@ function computeConcordance(revs) {
   const thetas = revs.map(r => r.theta);
   const ses = revs.map(r => {
     if (Number.isFinite(r.se) && r.se > 0) return r.se;
-    if (Number.isFinite(r.ci_lo) && Number.isFinite(r.ci_hi) && r.ci_lo !== 0 && r.ci_hi !== 0) {
-      return (r.ci_hi - r.ci_lo) / (2 * 1.96);
+    if (Number.isFinite(r.ci_lo) && Number.isFinite(r.ci_hi) && r.ci_hi > r.ci_lo) {
+      return (r.ci_hi - r.ci_lo) / (2 * Z975);
     }
-    return 0.1;
+    return NaN;
   });
+  const noSe = revs.filter((r, i) => !Number.isFinite(ses[i])).map(r => r.review_id);
+  if (noSe.length) {
+    return { error: 'Cannot pool: no standard error or confidence interval for ' + noSe.join(', ') + '.' };
+  }
 
   // Direction agreement
   const sorted = thetas.slice().sort((a, b) => a - b);
@@ -843,7 +854,7 @@ function computeConcordance(revs) {
   for (let i = 0; i < n; i++) qwTheta += wAdj[i] * thetas[i];
   qwTheta /= sumWAdj;
   const qwSe = 1.0 / Math.sqrt(sumWAdj);
-  const qwCi = [qwTheta - 1.96 * qwSe, qwTheta + 1.96 * qwSe];
+  const qwCi = [qwTheta - Z975 * qwSe, qwTheta + Z975 * qwSe];
 
   const minT = Math.min(...thetas);
   const maxT = Math.max(...thetas);
@@ -922,7 +933,7 @@ function computeDiscordance(revs, overlap, concordance) {
 
   const scopeD = scopeDivergence(revs);
   const inclusionD = inclusionDivergence(revs);
-  const overlapD = 1.0 - overlap.cca;
+  const overlapD = overlap.cca === null ? 0 : 1.0 - overlap.cca;
   const qualityD = qualityDivergence(revs);
   const methodD = methodDivergence(revs);
 
@@ -963,7 +974,7 @@ function synthesizeRecommendation(revs, overlap, amstarResults, concordance, dis
   const parts = [];
   parts.push(dirPct + '% of ' + n + ' reviews agree on effect direction.');
   parts.push('Quality-weighted pooled effect: ' + theta.toFixed(3) + ' (' + ci[0].toFixed(3) + ' to ' + ci[1].toFixed(3) + ').');
-  parts.push('Study overlap: CCA=' + overlap.cca.toFixed(3) + ' (' + overlap.groove + ').');
+  parts.push('Study overlap: ' + (overlap.cca === null ? 'CCA not computable (no study ids)' : 'CCA=' + overlap.cca.toFixed(3) + ' (' + overlap.groove + ')') + '.');
   parts.push('Median AMSTAR-2 confidence: ' + medianConf + '.');
   parts.push('Discordance: ' + disc + '.');
   if (disc !== 'Concordant' && discordance.factors.length > 0) {
@@ -993,6 +1004,10 @@ function runUmbrella(revs) {
     return { review_id: r.review_id, item_scores: {}, n_yes: 0, n_critical_yes: 0, n_critical_flaw: 0, confidence: 'Low' };
   });
   const concordance = computeConcordance(revs);
+  if (concordance.error) {
+    return { overlap: overlap, amstar_results: amstarResults, concordance: concordance, discordance: null,
+             recommendation: concordance.error, input_hash: computeInputHash(revs), certification: 'REJECT' };
+  }
   const discordance = computeDiscordance(revs, overlap, concordance);
   const recommendation = synthesizeRecommendation(revs, overlap, amstarResults, concordance, discordance);
   const inputHash = computeInputHash(revs);
@@ -1497,8 +1512,8 @@ function addReview() {
   const scopeTags = document.getElementById('inp-scopeTags').value
     .split(',').map(s => s.trim()).filter(s => s.length > 0);
 
-  let se = (ciHi - ciLo) / (2 * 1.96);
-  if (!Number.isFinite(se) || se <= 0) se = 0.1;
+  const se = (ciHi - ciLo) / (2 * Z975);
+  if (!Number.isFinite(se) || se <= 0) { alert('CI Upper must be greater than CI Lower.'); return; }
 
   const review = {
     review_id: reviewId,
@@ -1536,9 +1551,7 @@ function loadExample(name) {
     rev.study_ids = r.study_ids.slice();
     rev.scope_tags = r.scope_tags.slice();
     rev.amstar_items = Object.assign({}, r.amstar_items);
-    let se = (r.ci_hi - r.ci_lo) / (2 * 1.96);
-    if (!Number.isFinite(se) || se <= 0) se = 0.1;
-    rev.se = se;
+    rev.se = (r.ci_hi - r.ci_lo) / (2 * Z975);
     return rev;
   });
   renderReviewsTable();
@@ -1551,19 +1564,18 @@ function importData() {
     const data = JSON.parse(raw);
     if (data.reviews && Array.isArray(data.reviews)) {
       data.reviews.forEach(r => {
-        let se = 0.1;
-        if (Number.isFinite(r.ci_lo) && Number.isFinite(r.ci_hi)) {
-          se = (r.ci_hi - r.ci_lo) / (2 * 1.96);
+        let se = Number.isFinite(r.se) && r.se > 0 ? r.se : NaN;
+        if (!Number.isFinite(se) && Number.isFinite(r.ci_lo) && Number.isFinite(r.ci_hi) && r.ci_hi > r.ci_lo) {
+          se = (r.ci_hi - r.ci_lo) / (2 * Z975);
         }
-        if (!Number.isFinite(se) || se <= 0) se = 0.1;
         reviews.push({
           review_id: r.review_id || 'Unknown',
           label: r.label || r.review_id || 'Unknown',
           year: r.year || 2024,
           measure: r.measure || 'logOR',
           theta: safeNum(r.theta, 0),
-          ci_lo: safeNum(r.ci_lo, 0),
-          ci_hi: safeNum(r.ci_hi, 0),
+          ci_lo: safeNum(r.ci_lo, NaN),
+          ci_hi: safeNum(r.ci_hi, NaN),
           se: se,
           k: safeNum(r.k, 0),
           study_ids: r.study_ids || [],
@@ -1585,11 +1597,9 @@ function importData() {
       const vals = lines[i].split(',').map(v => v.trim());
       const row = {};
       headers.forEach((h, j) => { row[h] = vals[j] || ''; });
-      let se = 0.1;
-      const ciL = safeNum(row.ci_lo, 0);
-      const ciH = safeNum(row.ci_hi, 0);
-      if (ciL !== 0 && ciH !== 0) se = (ciH - ciL) / (2 * 1.96);
-      if (!Number.isFinite(se) || se <= 0) se = 0.1;
+      const ciL = safeNum(row.ci_lo, NaN);
+      const ciH = safeNum(row.ci_hi, NaN);
+      const se = (Number.isFinite(ciL) && Number.isFinite(ciH) && ciH > ciL) ? (ciH - ciL) / (2 * Z975) : NaN;
       reviews.push({
         review_id: row.review_id || 'R' + i,
         label: row.label || row.review_id || 'R' + i,
@@ -1615,6 +1625,7 @@ function importData() {
 function runAnalysis() {
   if (reviews.length < 2) { alert('At least 2 reviews are required.'); return; }
   analysisResult = runUmbrella(reviews);
+  if (analysisResult.concordance.error) { alert(analysisResult.concordance.error); analysisResult = null; return; }
 
   renderOverlapTab();
   renderQualityTab();
@@ -1647,7 +1658,7 @@ function renderOverlapTab() {
   const grooveBadgeClass = 'badge-' + o.groove.toLowerCase().replace(' ', '-');
 
   document.getElementById('overlapStats').innerHTML =
-    '<div class="stat-card"><div class="stat-value">' + o.cca.toFixed(4) + '<\/div><div class="stat-label">CCA<\/div><\/div>' +
+    '<div class="stat-card"><div class="stat-value">' + (o.cca === null ? 'n/a' : o.cca.toFixed(4)) + '<\/div><div class="stat-label">CCA<\/div><\/div>' +
     '<div class="stat-card"><div class="stat-value"><span class="badge ' + grooveBadgeClass + '">' + escapeHtml(o.groove) + '<\/span><\/div><div class="stat-label">GROOVE Classification<\/div><\/div>' +
     '<div class="stat-card"><div class="stat-value">' + o.n_unique_studies + '<\/div><div class="stat-label">Unique Studies<\/div><\/div>' +
     '<div class="stat-card"><div class="stat-value">' + o.n_total_citations + '<\/div><div class="stat-label">Total Citations<\/div><\/div>' +
@@ -1913,7 +1924,7 @@ function renderReportTab() {
   report += 'Certification: ' + r.certification + '\n\n';
 
   report += '1. STUDY OVERLAP\n';
-  report += '   CCA: ' + o.cca.toFixed(4) + ' (' + o.groove + ')\n';
+  report += '   CCA: ' + (o.cca === null ? 'not computable (no study ids)' : o.cca.toFixed(4) + ' (' + o.groove + ')') + '\n';
   report += '   Unique studies: ' + o.n_unique_studies + '\n';
   report += '   Total citations: ' + o.n_total_citations + '\n\n';
 
@@ -1948,7 +1959,7 @@ function renderReportTab() {
   // Methods paragraph
   const methods = 'We conducted an umbrella review (systematic review of systematic reviews) including ' +
     reviews.length + ' systematic reviews. Study overlap was quantified using the Corrected Covered Area ' +
-    '(CCA = ' + o.cca.toFixed(3) + ', classified as "' + o.groove + '" per the GROOVE framework; Pieper et al. 2014). ' +
+    '(CCA = ' + (o.cca === null ? 'not computable' : o.cca.toFixed(3)) + ', classified as "' + o.groove + '" per the GROOVE framework; Pieper et al. 2014). ' +
     'Methodological quality of each included review was assessed using AMSTAR-2 (Shea et al. 2017), with ' +
     'confidence ratings assigned based on critical and non-critical domains. Effect concordance was evaluated ' +
     'through direction agreement (' + (c.direction_agreement * 100).toFixed(0) + '%), pairwise CI overlap (' +
